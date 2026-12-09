@@ -1221,7 +1221,11 @@ impl ObserverPublishQueue {
         // Pre-trim at enqueue so (a) byte accounting reflects what will ship
         // and (b) one oversized leaf cannot force every frame it touches into
         // whole-envelope elision downstream.
-        observer::fit_observer_event_to_budget(&mut event);
+        if observer::payload_is_coalescable_chunk(&event.payload) {
+            observer::fit_observer_chunk_for_publish(&mut event);
+        } else {
+            observer::fit_observer_event_to_budget(&mut event);
+        }
         let bytes = observer::serialized_len(&event);
         self.pending_bytes += bytes;
         self.events.push_back((bytes, source_events, event));
@@ -1515,7 +1519,7 @@ impl ObserverChunkCoalescer {
 
         if let Some(pending) = self.pending.iter_mut().find(|pending| pending.key == key) {
             // Flush before appending if this would exceed the plaintext size limit.
-            if pending.text.len() + text.len() >= observer::OBSERVER_CHUNK_MAX_TEXT_BYTES {
+            if observer::chunk_text_merge_exceeds_coalesce_budget(&pending.text, &text) {
                 let events = self.flush();
                 // Start a new pending entry with the current chunk.
                 self.push_pending(key, event, text);
@@ -10019,6 +10023,46 @@ mod observer_chunk_coalescer_tests {
         event.payload["params"]["update"]["content"]["text"]
             .as_str()
             .expect("chunk text")
+    }
+
+    #[test]
+    fn escape_dense_coalesce_pre_flush_avoids_publish_schema_elision() {
+        let part = "\n".repeat(20_000);
+        let mut coalescer = ObserverChunkCoalescer::default();
+        assert!(coalescer
+            .ingest(chunk_event(
+                1,
+                "agent_message_chunk",
+                "message-dense",
+                &part
+            ))
+            .is_empty());
+        let ready = coalescer.ingest(chunk_event(
+            2,
+            "agent_message_chunk",
+            "message-dense",
+            &part,
+        ));
+        assert_eq!(ready.len(), 1, "escape-dense pair must pre-flush at ingest");
+        let mut first = ready[0].1.clone();
+        observer::fit_observer_chunk_for_publish(&mut first);
+        assert!(
+            observer::serialized_len(&first) <= buzz_core::observer::OBSERVER_MAX_PLAINTEXT_LEN
+        );
+        let first_text = chunk_text(&first);
+        assert!(
+            !first_text.contains("…[elided"),
+            "chunk publish path must not schema-elide text"
+        );
+
+        let flushed = coalescer.flush();
+        assert_eq!(flushed.len(), 1);
+        let mut second = flushed[0].1.clone();
+        observer::fit_observer_chunk_for_publish(&mut second);
+        assert!(
+            !chunk_text(&second).contains("…[elided"),
+            "second flushed chunk must stay chunk-visible after publish fit"
+        );
     }
 
     #[test]

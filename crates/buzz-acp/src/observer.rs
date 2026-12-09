@@ -215,10 +215,13 @@ fn hard_cap_chunk_text_if_needed(event: &mut ObserverEvent) {
     else {
         return;
     };
-    if text.len() <= OBSERVER_CHUNK_MAX_TEXT_BYTES
-        && serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN
-    {
-        return;
+    if text.len() <= OBSERVER_CHUNK_MAX_TEXT_BYTES {
+        if conservative_frame_fits(event) {
+            return;
+        }
+        if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
+            return;
+        }
     }
     let serialized_budget = chunk_text_only_serialized_budget();
     match cap_chunk_text_visible(text, OBSERVER_CHUNK_MAX_TEXT_BYTES, serialized_budget) {
@@ -233,6 +236,29 @@ fn hard_cap_chunk_text_if_needed(event: &mut ObserverEvent) {
             }
         }
     }
+}
+
+/// Whether merging two chunk text bodies should force a coalescer pre-flush.
+pub(crate) fn chunk_text_merge_exceeds_coalesce_budget(existing: &str, incoming: &str) -> bool {
+    if existing.len().saturating_add(incoming.len()) >= OBSERVER_CHUNK_MAX_TEXT_BYTES {
+        return true;
+    }
+    let mut merged = String::with_capacity(existing.len() + incoming.len());
+    merged.push_str(existing);
+    merged.push_str(incoming);
+    json_quoted_string_len(&merged) >= chunk_text_only_serialized_budget()
+}
+
+/// Trim a coalesced chunk at publish enqueue (protect text from schema elision).
+pub(crate) fn fit_observer_chunk_for_publish(event: &mut ObserverEvent) {
+    hard_cap_chunk_text_if_needed(event);
+    trim_observer_event_to_budget(
+        event,
+        TrimOptions {
+            allow_cheap_gate: false,
+            protect_chunk_text: true,
+        },
+    );
 }
 
 /// Trim an oversized observer telemetry frame so its serialized form fits under
@@ -392,9 +418,10 @@ fn chunk_truncation_boundaries(
     s: &str,
     half_budget: usize,
     marker_reserve: usize,
+    raw_max: usize,
 ) -> (usize, usize) {
     let half = half_budget
-        .min(OBSERVER_CHUNK_MAX_TEXT_BYTES.saturating_sub(marker_reserve) / 2)
+        .min(raw_max.saturating_sub(marker_reserve) / 2)
         .min(s.len());
     let head_end = floor_char_boundary(s, half);
     let tail_start = ceil_char_boundary(s, s.len().saturating_sub(half));
@@ -456,8 +483,9 @@ fn cap_chunk_text_visible<'a>(
     loop {
         let capped = assemble_visible_truncated_chunk(
             text,
-            chunk_truncation_boundaries(text, half, marker_reserve),
+            chunk_truncation_boundaries(text, half, marker_reserve, raw_max),
             raw_max,
+            serialized_max,
         );
         if chunk_text_fits_budgets(&capped, raw_max, serialized_max) {
             return Cow::Owned(capped);
@@ -467,38 +495,104 @@ fn cap_chunk_text_visible<'a>(
         }
         half /= 2;
     }
-    Cow::Owned(assemble_visible_truncated_chunk(
+    let last = assemble_visible_truncated_chunk(
         text,
-        chunk_truncation_boundaries(text, 1, marker_reserve),
+        chunk_truncation_boundaries(text, 1, marker_reserve, raw_max),
         raw_max,
+        serialized_max,
+    );
+    if chunk_text_fits_budgets(&last, raw_max, serialized_max) {
+        return Cow::Owned(last);
+    }
+    Cow::Owned(shrink_chunk_text_visible_last_resort(
+        text,
+        raw_max,
+        serialized_max,
+        marker_reserve,
     ))
+}
+
+fn shrink_chunk_text_visible_last_resort(
+    text: &str,
+    raw_max: usize,
+    serialized_max: usize,
+    marker_reserve: usize,
+) -> String {
+    let mut lo = 1usize;
+    let mut hi = text.len().min(raw_max);
+    let mut best = assemble_visible_truncated_chunk(
+        text,
+        chunk_truncation_boundaries(text, 1, marker_reserve, raw_max),
+        raw_max,
+        serialized_max,
+    );
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let capped = assemble_visible_truncated_chunk(
+            text,
+            chunk_truncation_boundaries(text, mid, marker_reserve, raw_max),
+            raw_max,
+            serialized_max,
+        );
+        if chunk_text_fits_budgets(&capped, raw_max, serialized_max) {
+            best = capped;
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
 }
 
 fn assemble_visible_truncated_chunk(
     text: &str,
     (head_end, tail_start): (usize, usize),
     raw_max: usize,
+    serialized_max: usize,
 ) -> String {
-    let tail_len = text.len().saturating_sub(tail_start);
-    let removed = tail_start.saturating_sub(head_end);
+    let mut removed = tail_start.saturating_sub(head_end);
+    if removed == 0 && text.len() > 1 {
+        removed = 1;
+    }
     let marker = chunk_emit_truncation_marker(removed);
+    let tail_len = text.len().saturating_sub(tail_start);
     let mut capped = String::with_capacity(head_end + marker.len() + tail_len);
     capped.push_str(&text[..head_end]);
     capped.push_str(&marker);
     capped.push_str(&text[tail_start..]);
     if capped.len() > raw_max {
-        truncate_on_char_boundary(&capped, raw_max)
-    } else {
-        capped
+        capped = truncate_on_char_boundary(&capped, raw_max);
+        let tail_kept = capped
+            .strip_prefix(&text[..head_end.min(capped.len())])
+            .and_then(|rest| rest.strip_prefix(&marker))
+            .map(|tail| tail.len())
+            .unwrap_or(0);
+        let actual_removed = text
+            .len()
+            .saturating_sub(head_end.min(capped.len()) + tail_kept);
+        if actual_removed != removed {
+            let marker = chunk_emit_truncation_marker(actual_removed);
+            capped.clear();
+            let head_end =
+                floor_char_boundary(text, head_end.min(raw_max.saturating_sub(marker.len())));
+            capped.push_str(&text[..head_end]);
+            capped.push_str(&marker);
+            let tail_budget = raw_max.saturating_sub(capped.len());
+            if tail_budget > 0 && tail_start < text.len() {
+                let tail = truncate_on_char_boundary(&text[tail_start..], tail_budget);
+                capped.push_str(&tail);
+            }
+        }
     }
+    if !chunk_text_fits_budgets(&capped, raw_max, serialized_max) && capped.len() > 1 {
+        capped = truncate_on_char_boundary(&capped, capped.len().saturating_sub(1));
+    }
+    capped
 }
 
 /// Exact serde_json quoted-string length (including wrapping `"` characters).
 fn json_quoted_string_len(value: &str) -> usize {
-    2 + value
-        .bytes()
-        .map(json_escaped_byte_len)
-        .sum::<usize>()
+    2 + value.bytes().map(json_escaped_byte_len).sum::<usize>()
 }
 
 fn json_escaped_byte_len(byte: u8) -> usize {
