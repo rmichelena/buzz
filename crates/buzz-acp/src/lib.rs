@@ -8968,7 +8968,7 @@ mod observer_snapshot_race_tests {
     /// Oversized wire frames are trimmed at emit time; the relay publisher must
     /// still encrypt and forward the schema-preserving payload.
     #[tokio::test(start_paused = true)]
-    async fn stubbed_oversized_emit_publishes_through_relay() {
+    async fn trimmed_oversized_emit_publishes_through_relay() {
         let observer = observer::ObserverHandle::in_process();
         let agent_keys = Keys::generate();
         let owner_keys = Keys::generate();

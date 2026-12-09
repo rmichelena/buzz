@@ -19,6 +19,17 @@ use tokio::sync::broadcast;
 
 const OBSERVER_BUFFER_CAP: usize = 1_000;
 
+/// Skip full serialized measurement when raw string leaves are clearly small.
+const EMIT_TRIM_LEAF_BYTES_THRESHOLD: usize = 40_000;
+
+/// Hard cap on a single chunk's text at emit — no elision markers (the coalescer
+/// merges raw text; the publisher runs the schema-preserving trim).
+const EMIT_CHUNK_TEXT_HARD_CAP: usize = 60_000;
+
+/// Max length retained for variable envelope string fields after stub fallback.
+const MAX_METADATA_FIELD_BYTES: usize = 256;
+
+
 /// Best-effort metadata attached to observer events.
 #[derive(Clone, Debug, Default)]
 pub struct ObserverContext {
@@ -121,10 +132,10 @@ impl ObserverHandle {
             started_at: context.started_at.clone(),
             payload,
         };
-        // Schema-preserving leaf elision (same path as the relay publisher) so
-        // in-process replay/broadcast copies stay under cap without flattening
-        // `params.update` or other wire shape Desktop consumes.
-        fit_observer_event_to_budget(&mut event);
+        // Bound in-process copies before replay/broadcast. Chunk streams skip
+        // elision markers (coalescer merges raw text); other frames share the
+        // publisher's schema-preserving leaf trim with a cheap size gate.
+        fit_observer_event_at_emit(&mut event);
 
         match self.inner.buffer.lock() {
             Ok(mut buffer) => {
@@ -145,9 +156,63 @@ impl ObserverHandle {
 /// Bytes of head and tail to retain from an elided string leaf.
 pub(crate) const OBSERVER_LEAF_RETAIN_BYTES: usize = 3_000;
 
+fn fit_observer_event_at_emit(event: &mut ObserverEvent) {
+    if payload_is_coalescable_chunk(&event.payload) {
+        hard_cap_chunk_text(&mut event.payload);
+        return;
+    }
+    fit_observer_event_to_budget(event);
+}
+
+/// True when the payload is a streaming chunk the [`ObserverChunkCoalescer`] merges.
+pub(crate) fn payload_is_coalescable_chunk(payload: &serde_json::Value) -> bool {
+    matches!(
+        payload
+            .pointer("/params/update/sessionUpdate")
+            .and_then(|value| value.as_str()),
+        Some("agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk")
+    )
+}
+
+/// Truncate oversized chunk text without elision markers so coalescing stays literal.
+fn hard_cap_chunk_text(payload: &mut serde_json::Value) {
+    let text_len = payload
+        .pointer("/params/update/content/text")
+        .and_then(|value| value.as_str())
+        .map(|text| text.len())
+        .unwrap_or(0);
+    if text_len <= EMIT_CHUNK_TEXT_HARD_CAP {
+        return;
+    }
+    let truncated = truncate_on_char_boundary(
+        payload
+            .pointer("/params/update/content/text")
+            .and_then(|value| value.as_str())
+            .expect("len check ensures text leaf exists"),
+        EMIT_CHUNK_TEXT_HARD_CAP,
+    );
+    if let Some(content) = payload
+        .pointer_mut("/params/update/content")
+        .and_then(|value| value.as_object_mut())
+    {
+        content.insert("text".to_string(), serde_json::Value::String(truncated));
+    }
+}
+
+fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let end = floor_char_boundary(s, max_bytes);
+    s[..end].to_string()
+}
+
 /// Trim an oversized observer telemetry frame so its serialized form fits under
 /// [`OBSERVER_MAX_PLAINTEXT_LEN`], preserving schema for Desktop consumers.
 pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
+    if likely_under_budget(event) {
+        return;
+    }
     if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
         return;
     }
@@ -165,6 +230,50 @@ pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
         "elided": format!("{} payload too large", event.kind),
         "originalBytes": original_payload_bytes,
     });
+    cap_observer_metadata(event);
+    if serialized_len(event) > OBSERVER_MAX_PLAINTEXT_LEN {
+        event.kind = truncate_on_char_boundary(&event.kind, MAX_METADATA_FIELD_BYTES);
+        cap_observer_metadata(event);
+    }
+}
+
+fn likely_under_budget(event: &ObserverEvent) -> bool {
+    let payload_strings = sum_string_leaf_bytes(&event.payload);
+    if payload_strings > EMIT_TRIM_LEAF_BYTES_THRESHOLD {
+        return false;
+    }
+    let envelope = event.kind.len()
+        + event.timestamp.len()
+        + event.channel_id.as_ref().map(|s| s.len()).unwrap_or(0)
+        + event.session_id.as_ref().map(|s| s.len()).unwrap_or(0)
+        + event.turn_id.as_ref().map(|s| s.len()).unwrap_or(0)
+        + event.started_at.as_ref().map(|s| s.len()).unwrap_or(0)
+        + 64;
+    payload_strings + envelope + payload_strings / 2 < OBSERVER_MAX_PLAINTEXT_LEN
+}
+
+fn sum_string_leaf_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(s) => s.len(),
+        serde_json::Value::Array(items) => items.iter().map(sum_string_leaf_bytes).sum(),
+        serde_json::Value::Object(map) => map.values().map(sum_string_leaf_bytes).sum(),
+        _ => 0,
+    }
+}
+
+fn cap_observer_metadata(event: &mut ObserverEvent) {
+    cap_optional_string(&mut event.channel_id);
+    cap_optional_string(&mut event.session_id);
+    cap_optional_string(&mut event.turn_id);
+    cap_optional_string(&mut event.started_at);
+}
+
+fn cap_optional_string(field: &mut Option<String>) {
+    if let Some(value) = field {
+        if value.len() > MAX_METADATA_FIELD_BYTES {
+            *value = truncate_on_char_boundary(value, MAX_METADATA_FIELD_BYTES);
+        }
+    }
 }
 
 pub(crate) fn serialized_len(event: &ObserverEvent) -> usize {
@@ -186,8 +295,10 @@ impl Write for ByteCount {
 
 fn count_serialized_bytes<T: serde::Serialize>(value: &T) -> usize {
     let mut counter = ByteCount(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 fn value_serialized_len(value: &serde_json::Value) -> usize {
@@ -389,7 +500,7 @@ mod emit_payload_cap_tests {
     }
 
     #[test]
-    fn oversized_message_chunk_preserves_content_text() {
+    fn oversized_message_chunk_skips_elision_markers_at_emit() {
         let mut event = sample_event(
             "acp_read",
             serde_json::json!({
@@ -403,11 +514,41 @@ mod emit_payload_cap_tests {
                 }
             }),
         );
-        fit_observer_event_to_budget(&mut event);
+        fit_observer_event_at_emit(&mut event);
         let text = event.payload["params"]["update"]["content"]["text"]
             .as_str()
             .unwrap();
-        assert!(text.contains("…[elided"));
+        assert!(
+            !text.contains("…[elided"),
+            "chunks must not inject elision markers before coalescing"
+        );
         assert!(text.starts_with("y"));
+        assert!(text.len() <= EMIT_CHUNK_TEXT_HARD_CAP);
+    }
+
+    #[test]
+    fn likely_under_budget_skips_serialize_for_small_frames() {
+        let event = sample_event("acp_read", serde_json::json!({ "body": "ok" }));
+        assert!(likely_under_budget(&event));
+    }
+
+    #[test]
+    fn metadata_fields_capped_after_stub_fallback() {
+        let long = "k".repeat(4_000);
+        let mut event = ObserverEvent {
+            seq: 1,
+            timestamp: "2026-06-16T00:00:00Z".to_string(),
+            kind: "acp_read".to_string(),
+            agent_index: None,
+            channel_id: Some(long.clone()),
+            session_id: Some(long.clone()),
+            turn_id: Some(long),
+            started_at: None,
+            payload: serde_json::json!({ "elided": "stub", "originalBytes": 1 }),
+        };
+        cap_observer_metadata(&mut event);
+        assert!(event.channel_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
+        assert!(event.session_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
+        assert!(event.turn_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
     }
 }
