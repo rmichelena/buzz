@@ -9126,6 +9126,58 @@ mod observer_snapshot_race_tests {
             "each event must be published exactly once, in order"
         );
     }
+
+    /// Oversized wire frames are stubbed at emit time; the relay publisher must
+    /// still encrypt and forward the capped payload.
+    #[tokio::test(start_paused = true)]
+    async fn stubbed_oversized_emit_publishes_through_relay() {
+        let observer = observer::ObserverHandle::in_process();
+        let agent_keys = Keys::generate();
+        let owner_keys = Keys::generate();
+        let (publisher, mut published_rx) = RelayEventPublisher::test_pair();
+
+        observer.emit(
+            "acp_read",
+            Some(0),
+            &observer::context_for(None, None, None),
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tool-99",
+                        "status": "completed",
+                        "rawOutput": "z".repeat(100_000),
+                    }
+                }
+            }),
+        );
+        let rx = observer.subscribe();
+        let snapshot = observer.snapshot();
+        assert_eq!(snapshot[0].payload["toolCallId"], "tool-99");
+        drop(observer);
+
+        run_relay_observer_publisher(
+            snapshot,
+            rx,
+            publisher,
+            agent_keys.clone(),
+            agent_keys.public_key().to_hex(),
+            owner_keys.public_key().to_hex(),
+            owner_keys.public_key(),
+        )
+        .await;
+
+        let event = published_rx
+            .recv()
+            .await
+            .expect("publisher must emit stubbed frame");
+        let payload: serde_json::Value =
+            decrypt_observer_payload(&owner_keys, &event).expect("decrypt published frame");
+        assert_eq!(payload["payload"]["toolCallId"], "tool-99");
+        assert_eq!(payload["payload"]["status"], "completed");
+        assert!(payload["payload"].get("rawOutput").is_none());
+    }
 }
 
 #[cfg(test)]

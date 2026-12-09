@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use buzz_core::observer::OBSERVER_MAX_PLAINTEXT_LEN;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -108,6 +109,7 @@ impl ObserverHandle {
         context: &ObserverContext,
         payload: serde_json::Value,
     ) {
+        let payload = cap_observer_emit_payload(payload);
         let event = ObserverEvent {
             seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -136,6 +138,45 @@ impl ObserverHandle {
     }
 }
 
+/// Cap in-process observer payloads before they are cloned into the replay
+/// buffer and the broadcast channel. The relay publisher trims again before
+/// encrypting, but those two in-memory copies previously retained the full
+/// wire frame (multi-megabyte OMP shell traces).
+fn cap_observer_emit_payload(payload: serde_json::Value) -> serde_json::Value {
+    let original_bytes = serde_json::to_string(&payload)
+        .map(|serialized| serialized.len())
+        .unwrap_or(0);
+    if original_bytes <= OBSERVER_MAX_PLAINTEXT_LEN {
+        return payload;
+    }
+    stub_oversized_emit_payload(&payload, original_bytes)
+}
+
+fn stub_oversized_emit_payload(payload: &serde_json::Value, original_bytes: usize) -> serde_json::Value {
+    let update = payload
+        .pointer("/params/update")
+        .or_else(|| payload.get("update"));
+
+    let mut stub = serde_json::json!({
+        "originalBytes": original_bytes,
+    });
+    if let Some(method) = payload.get("method").and_then(|value| value.as_str()) {
+        stub["method"] = serde_json::json!(method);
+    }
+    if let Some(update) = update {
+        if let Some(session_update) = update.get("sessionUpdate").and_then(|v| v.as_str()) {
+            stub["sessionUpdate"] = serde_json::json!(session_update);
+        }
+        if let Some(tool_call_id) = update.get("toolCallId").and_then(|v| v.as_str()) {
+            stub["toolCallId"] = serde_json::json!(tool_call_id);
+        }
+        if let Some(status) = update.get("status").and_then(|v| v.as_str()) {
+            stub["status"] = serde_json::json!(status);
+        }
+    }
+    stub
+}
+
 /// Build observer context values from optional channel/session/turn IDs.
 pub fn context_for(
     channel_id: Option<uuid::Uuid>,
@@ -162,5 +203,69 @@ pub fn context_for_turn(
         session_id,
         turn_id: Some(turn_id),
         started_at: Some(started_at),
+    }
+}
+
+#[cfg(test)]
+mod emit_payload_cap_tests {
+    use super::*;
+
+    fn tool_call_update_payload(raw_output_len: usize) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-bash-1",
+                    "status": "in_progress",
+                    "rawOutput": "x".repeat(raw_output_len),
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn small_payload_passes_through_unchanged() {
+        let payload = tool_call_update_payload(32);
+        let capped = cap_observer_emit_payload(payload.clone());
+        assert_eq!(capped, payload);
+    }
+
+    #[test]
+    fn oversized_payload_becomes_parseable_stub_with_tool_call_id() {
+        let payload = tool_call_update_payload(100_000);
+        let capped = cap_observer_emit_payload(payload);
+        assert!(
+            capped.get("rawOutput").is_none(),
+            "stub must drop oversized leaf"
+        );
+        assert_eq!(capped["method"], "session/update");
+        assert_eq!(capped["sessionUpdate"], "tool_call_update");
+        assert_eq!(capped["toolCallId"], "tool-bash-1");
+        assert_eq!(capped["status"], "in_progress");
+        assert!(capped["originalBytes"].as_u64().unwrap() > OBSERVER_MAX_PLAINTEXT_LEN as u64);
+        serde_json::to_string(&capped).expect("stub must be valid JSON");
+    }
+
+    #[test]
+    fn emit_stores_stub_in_buffer_and_broadcast() {
+        let observer = ObserverHandle::in_process();
+        let mut rx = observer.subscribe();
+        let payload = tool_call_update_payload(100_000);
+        observer.emit(
+            "acp_read",
+            Some(0),
+            &ObserverContext::default(),
+            payload,
+        );
+
+        let snapshot = observer.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].payload["toolCallId"], "tool-bash-1");
+
+        let live = rx.try_recv().expect("broadcast must deliver stub");
+        assert_eq!(live.payload["toolCallId"], "tool-bash-1");
     }
 }
