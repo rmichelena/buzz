@@ -1312,7 +1312,8 @@ impl ObserverPublishQueue {
             if gathering && event.channel_id == channel {
                 picked.push(event);
                 if picked.len() > 1
-                    && observer::serialized_len(&batch_envelope(&picked)) > OBSERVER_MAX_PLAINTEXT_LEN
+                    && observer::serialized_len(&batch_envelope(&picked))
+                        > OBSERVER_MAX_PLAINTEXT_LEN
                 {
                     // Frame full: the overflow event stays queued and leads
                     // its channel's next slot.
@@ -9015,12 +9016,88 @@ mod observer_snapshot_race_tests {
         assert_eq!(update["toolCallId"], "tool-99");
         assert_eq!(update["status"], "completed");
         assert!(
-            update["rawOutput"]
-                .as_str()
-                .unwrap()
-                .contains("…[elided"),
+            update["rawOutput"].as_str().unwrap().contains("…[elided"),
             "oversized rawOutput must be elided in place"
         );
+    }
+
+    /// Oversized chunk text travels emit → coalescer → publish without losing schema.
+    #[tokio::test(start_paused = true)]
+    async fn oversized_chunk_emit_coalesces_and_publishes() {
+        let observer = observer::ObserverHandle::in_process();
+        let agent_keys = Keys::generate();
+        let owner_keys = Keys::generate();
+        let (publisher, mut published_rx) = RelayEventPublisher::test_pair();
+
+        let context = observer::context_for(None, Some("sess-1".into()), Some("turn-1".into()));
+        observer.emit(
+            "acp_read",
+            Some(0),
+            &context,
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-oversized",
+                        "content": { "text": format!("stream-head {}", "w".repeat(100_000)) },
+                    }
+                }
+            }),
+        );
+        let snapshot = observer.snapshot();
+        let flushed = {
+            let mut coalescer = ObserverChunkCoalescer::default();
+            assert!(coalescer.ingest(snapshot[0].clone()).is_empty());
+            coalescer.ingest(observer::ObserverEvent {
+                seq: 2,
+                timestamp: "2026-04-29T04:00:02Z".to_string(),
+                kind: "turn_started".to_string(),
+                agent_index: Some(0),
+                channel_id: context.channel_id.clone(),
+                session_id: context.session_id.clone(),
+                turn_id: context.turn_id.clone(),
+                started_at: None,
+                payload: serde_json::json!({ "type": "turn_started" }),
+            })
+        };
+        let merged = &flushed[0].1;
+        assert!(
+            observer::serialized_len(merged) <= OBSERVER_MAX_PLAINTEXT_LEN,
+            "coalesced chunk frame must fit before relay publish"
+        );
+        let coalesced_text = merged.payload["params"]["update"]["content"]["text"]
+            .as_str()
+            .expect("coalesced text");
+        assert!(coalesced_text.contains("stream-head"));
+        assert!(
+            coalesced_text.contains("…[truncated") || coalesced_text.contains("…[elided"),
+            "oversized chunk must show a visible gap before publish"
+        );
+
+        let rx = observer.subscribe();
+        drop(observer);
+        run_relay_observer_publisher(
+            vec![merged.clone()],
+            rx,
+            publisher,
+            agent_keys.clone(),
+            agent_keys.public_key().to_hex(),
+            owner_keys.public_key().to_hex(),
+            owner_keys.public_key(),
+        )
+        .await;
+
+        let event = published_rx
+            .recv()
+            .await
+            .expect("publisher must emit coalesced chunk");
+        let payload: serde_json::Value =
+            decrypt_observer_payload(&owner_keys, &event).expect("decrypt published frame");
+        let text = payload["payload"]["params"]["update"]["content"]["text"]
+            .as_str()
+            .expect("merged chunk text survives to relay");
+        assert!(text.contains("stream-head"));
     }
 }
 
@@ -13526,7 +13603,10 @@ mod observer_payload_trim_tests {
             "a leaf at the retain floor must not shrink"
         );
         let longer = "L".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES * 2 + 100);
-        assert!(observer::leaf_shrinks(&longer), "a clearly larger leaf must shrink");
+        assert!(
+            observer::leaf_shrinks(&longer),
+            "a clearly larger leaf must shrink"
+        );
     }
 
     #[test]
