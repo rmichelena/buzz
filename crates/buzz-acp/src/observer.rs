@@ -35,6 +35,12 @@ const CHUNK_TEXT_JSON_PATH: &[&str] = &["params", "update", "content", "text"];
 /// Upper bound on leaf-elision passes before stub fallback.
 const MAX_TRIM_PASSES: usize = 64;
 
+/// Conservative serialized size for the observer frame envelope excluding payload text.
+const OBSERVER_EVENT_ENVELOPE_UPPER: usize = 512;
+
+/// Minimum chunk text retained before falling back to a generic elided stub.
+const MIN_CHUNK_STUB_TEXT_BYTES: usize = 256;
+
 /// Leaves elided per pass before a single serialized-length check.
 const LEAVES_PER_TRIM_PASS: usize = 32;
 
@@ -207,24 +213,10 @@ fn hard_cap_chunk_text_with_visible_truncation(payload: &mut serde_json::Value) 
     else {
         return;
     };
-    let marker_reserve = chunk_emit_truncation_marker(usize::MAX).len();
-    let body_budget = OBSERVER_CHUNK_MAX_TEXT_BYTES.saturating_sub(marker_reserve);
-    if text.len() <= body_budget {
+    let serialized_budget = chunk_text_only_serialized_budget();
+    let capped = cap_chunk_text_visible(text, OBSERVER_CHUNK_MAX_TEXT_BYTES, serialized_budget);
+    if capped == text {
         return;
-    }
-    let (head_end, tail_start) = chunk_truncation_boundaries(text, marker_reserve);
-    let tail_len = text.len() - tail_start;
-    let removed = tail_start.saturating_sub(head_end);
-    let marker = chunk_emit_truncation_marker(removed);
-    let mut capped = {
-        let mut out = String::with_capacity(head_end + marker.len() + tail_len);
-        out.push_str(&text[..head_end]);
-        out.push_str(&marker);
-        out.push_str(&text[tail_start..]);
-        out
-    };
-    if capped.len() > OBSERVER_CHUNK_MAX_TEXT_BYTES {
-        capped = truncate_on_char_boundary(&capped, OBSERVER_CHUNK_MAX_TEXT_BYTES);
     }
     if let Some(content) = payload
         .pointer_mut("/params/update/content")
@@ -311,19 +303,20 @@ fn apply_fallback_stub(
 ) {
     let is_chunk = opts.protect_chunk_text || payload_is_coalescable_chunk(&event.payload);
     if is_chunk {
-        let text = preserved_chunk_text
+        let mut text = preserved_chunk_text
+            .map(|value| value.to_string())
             .or_else(|| {
                 event
                     .payload
                     .pointer("/params/update/content/text")
                     .and_then(|value| value.as_str())
+                    .map(|value| value.to_string())
             })
-            .unwrap_or("");
-        event.payload = chunk_preserving_stub_payload(event, original_payload_bytes, text);
-        cap_observer_metadata(event);
-        if serialized_len(event) > OBSERVER_MAX_PLAINTEXT_LEN {
-            event.payload = generic_stub_payload(event, original_payload_bytes);
+            .unwrap_or_default();
+        if fit_chunk_preserving_stub(event, original_payload_bytes, &mut text) {
+            return;
         }
+        event.payload = generic_stub_payload(event, original_payload_bytes);
     } else {
         event.payload = generic_stub_payload(event, original_payload_bytes);
         cap_observer_metadata(event);
@@ -385,13 +378,139 @@ fn stub_message_id(value: Option<&serde_json::Value>) -> serde_json::Value {
     }
 }
 
-/// Head/tail retain sizes for chunk emit truncation (near `OBSERVER_CHUNK_MAX_TEXT_BYTES`).
-fn chunk_truncation_boundaries(s: &str, marker_reserve: usize) -> (usize, usize) {
-    let body_budget = OBSERVER_CHUNK_MAX_TEXT_BYTES.saturating_sub(marker_reserve);
-    let half = body_budget / 2;
-    let head_end = floor_char_boundary(s, half.min(s.len()));
+/// Head/tail retain sizes for chunk emit truncation.
+fn chunk_truncation_boundaries(
+    s: &str,
+    half_budget: usize,
+    marker_reserve: usize,
+) -> (usize, usize) {
+    let half = half_budget
+        .min(OBSERVER_CHUNK_MAX_TEXT_BYTES.saturating_sub(marker_reserve) / 2)
+        .min(s.len());
+    let head_end = floor_char_boundary(s, half);
     let tail_start = ceil_char_boundary(s, s.len().saturating_sub(half));
     (head_end, tail_start.max(head_end))
+}
+
+/// Serialized byte budget for `content.text` in a minimal chunk frame (emit hard-cap only).
+///
+/// Uses a text-only chunk template so non-text overflow on the same payload does not
+/// shrink protected chunk text before leaf trim / stub fallback run.
+fn chunk_text_only_serialized_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let minimal = serde_json::json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg-budget",
+                    "content": { "text": "" }
+                }
+            }
+        });
+        OBSERVER_MAX_PLAINTEXT_LEN
+            .saturating_sub(value_serialized_len(&minimal) + OBSERVER_EVENT_ENVELOPE_UPPER)
+    })
+}
+
+fn chunk_stub_text_serialized_budget(
+    event: &ObserverEvent,
+    original_payload_bytes: usize,
+) -> usize {
+    let mut scratch = event.clone();
+    scratch.payload = chunk_preserving_stub_payload(&scratch, original_payload_bytes, "");
+    cap_observer_metadata(&mut scratch);
+    OBSERVER_MAX_PLAINTEXT_LEN.saturating_sub(serialized_len(&scratch))
+}
+
+fn chunk_text_fits_budgets(text: &str, raw_max: usize, serialized_max: usize) -> bool {
+    text.len() <= raw_max && conservative_quoted_string_len(text) <= serialized_max
+}
+
+/// Visible head/tail truncation honoring raw and JSON-escape serialized budgets.
+fn cap_chunk_text_visible(text: &str, raw_max: usize, serialized_max: usize) -> String {
+    if chunk_text_fits_budgets(text, raw_max, serialized_max) {
+        return text.to_string();
+    }
+    if text.len() > raw_max {
+        let marker_reserve = chunk_emit_truncation_marker(usize::MAX).len();
+        let mut half = (raw_max.saturating_sub(marker_reserve) / 2).max(1);
+        loop {
+            let capped = assemble_visible_truncated_chunk(
+                text,
+                chunk_truncation_boundaries(text, half, marker_reserve),
+            );
+            if chunk_text_fits_budgets(&capped, raw_max, serialized_max) {
+                return capped;
+            }
+            if half <= 1 {
+                break;
+            }
+            half /= 2;
+        }
+    }
+    shrink_chunk_text_to_serialized_budget(text, raw_max, serialized_max)
+}
+
+fn assemble_visible_truncated_chunk(text: &str, (head_end, tail_start): (usize, usize)) -> String {
+    let tail_len = text.len().saturating_sub(tail_start);
+    let removed = tail_start.saturating_sub(head_end);
+    let marker = chunk_emit_truncation_marker(removed);
+    let mut capped = String::with_capacity(head_end + marker.len() + tail_len);
+    capped.push_str(&text[..head_end]);
+    capped.push_str(&marker);
+    capped.push_str(&text[tail_start..]);
+    if capped.len() > OBSERVER_CHUNK_MAX_TEXT_BYTES {
+        truncate_on_char_boundary(&capped, OBSERVER_CHUNK_MAX_TEXT_BYTES)
+    } else {
+        capped
+    }
+}
+
+fn shrink_chunk_text_to_serialized_budget(
+    text: &str,
+    raw_max: usize,
+    serialized_max: usize,
+) -> String {
+    let mut lo = 1usize;
+    let mut hi = text.len().min(raw_max);
+    let mut best = truncate_on_char_boundary(text, lo);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = truncate_on_char_boundary(text, mid);
+        if conservative_quoted_string_len(&candidate) <= serialized_max {
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
+}
+
+/// Shrink chunk text in place until a chunk-preserving stub fits the wire cap.
+fn fit_chunk_preserving_stub(
+    event: &mut ObserverEvent,
+    original_payload_bytes: usize,
+    text: &mut String,
+) -> bool {
+    loop {
+        event.payload = chunk_preserving_stub_payload(event, original_payload_bytes, text);
+        cap_observer_metadata(event);
+        if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
+            return true;
+        }
+        if text.len() <= MIN_CHUNK_STUB_TEXT_BYTES {
+            return false;
+        }
+        let serialized_budget = chunk_stub_text_serialized_budget(event, original_payload_bytes);
+        let previous = text.clone();
+        *text = cap_chunk_text_visible(text, text.len(), serialized_budget);
+        if *text == previous {
+            return false;
+        }
+    }
 }
 
 fn stub_kind_label(kind: &str) -> String {
@@ -1037,5 +1156,85 @@ mod emit_payload_cap_tests {
         let mut event = sample_event("acp_read", serde_json::json!({ "body": esc }));
         fit_observer_event_to_budget(&mut event);
         assert_frame_within_cap(&event);
+    }
+
+    #[test]
+    fn escape_dense_chunk_text_stays_chunk_preserving_at_emit() {
+        let text = "\n".repeat(55_000);
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-dense",
+                        "content": { "text": text }
+                    }
+                }
+            }),
+        );
+        fit_observer_event_at_emit(&mut event);
+        assert_frame_within_cap(&event);
+        assert_eq!(
+            event.payload["params"]["update"]["sessionUpdate"],
+            "agent_message_chunk"
+        );
+        let preserved = event.payload["params"]["update"]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            preserved.len() >= 5_000,
+            "escape-dense chunk must retain substantial text, got len={}",
+            preserved.len()
+        );
+        assert!(
+            !event.payload.get("elided").is_some(),
+            "must not fall back to generic elided stub"
+        );
+    }
+
+    #[test]
+    fn escape_dense_chunk_stub_fallback_preserves_chunk_schema() {
+        let text = "\n".repeat(55_000);
+        let floor_leaf = "m".repeat(OBSERVER_LEAF_RETAIN_BYTES);
+        let blobs: Vec<serde_json::Value> = (0..45)
+            .map(|_| serde_json::Value::String(floor_leaf.clone()))
+            .collect();
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-dense-heavy",
+                        "content": {
+                            "text": text,
+                            "blobs": blobs,
+                        }
+                    }
+                }
+            }),
+        );
+        fit_observer_event_at_emit(&mut event);
+        assert_frame_within_cap(&event);
+        assert_eq!(
+            event.payload["params"]["update"]["sessionUpdate"],
+            "agent_message_chunk"
+        );
+        let preserved = event.payload["params"]["update"]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            preserved.len() >= 1_000,
+            "stub path must shrink text, not drop chunk"
+        );
+        assert!(
+            event.payload["params"]["update"]
+                .get("elidedNonText")
+                .is_some(),
+            "must use chunk-preserving stub, not generic elided payload"
+        );
     }
 }
