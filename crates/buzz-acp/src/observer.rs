@@ -19,15 +19,23 @@ use tokio::sync::broadcast;
 
 const OBSERVER_BUFFER_CAP: usize = 1_000;
 
-/// Skip full serialized measurement when raw string leaves are clearly small.
-const EMIT_TRIM_LEAF_BYTES_THRESHOLD: usize = 40_000;
+/// Soft pre-flush threshold shared with [`super::ObserverChunkCoalescer`]: one
+/// chunk's `content.text` must stay under this before coalescing. Must remain in
+/// sync with `OBSERVER_CHUNK_MAX_TEXT_BYTES` in `lib.rs`.
+pub(crate) const OBSERVER_CHUNK_MAX_TEXT_BYTES: usize = 60_000;
 
-/// Hard cap on a single chunk's text at emit — no elision markers (the coalescer
-/// merges raw text; the publisher runs the schema-preserving trim).
-const EMIT_CHUNK_TEXT_HARD_CAP: usize = 60_000;
-
-/// Max length retained for variable envelope string fields after stub fallback.
+/// Max retained length for variable envelope string fields after stub fallback.
 const MAX_METADATA_FIELD_BYTES: usize = 256;
+
+/// Path to the streaming chunk body protected from schema elision markers at emit.
+const CHUNK_TEXT_JSON_PATH: &[&str] = &["params", "update", "content", "text"];
+
+struct TrimOptions {
+    /// When true, skip `serialized_len` only if a conservative upper bound fits.
+    allow_cheap_gate: bool,
+    /// When true, leave `content.text` untouched by leaf elision (emit path).
+    protect_chunk_text: bool,
+}
 
 
 /// Best-effort metadata attached to observer events.
@@ -157,11 +165,17 @@ impl ObserverHandle {
 pub(crate) const OBSERVER_LEAF_RETAIN_BYTES: usize = 3_000;
 
 fn fit_observer_event_at_emit(event: &mut ObserverEvent) {
-    if payload_is_coalescable_chunk(&event.payload) {
-        hard_cap_chunk_text(&mut event.payload);
-        return;
+    let is_chunk = payload_is_coalescable_chunk(&event.payload);
+    if is_chunk {
+        hard_cap_chunk_text_with_visible_truncation(&mut event.payload);
     }
-    fit_observer_event_to_budget(event);
+    trim_observer_event_to_budget(
+        event,
+        TrimOptions {
+            allow_cheap_gate: !is_chunk,
+            protect_chunk_text: is_chunk,
+        },
+    );
 }
 
 /// True when the payload is a streaming chunk the [`ObserverChunkCoalescer`] merges.
@@ -174,28 +188,34 @@ pub(crate) fn payload_is_coalescable_chunk(payload: &serde_json::Value) -> bool 
     )
 }
 
-/// Truncate oversized chunk text without elision markers so coalescing stays literal.
-fn hard_cap_chunk_text(payload: &mut serde_json::Value) {
-    let text_len = payload
+fn chunk_emit_truncation_marker(removed_bytes: usize) -> String {
+    format!("…[truncated {removed_bytes} bytes at emit]…")
+}
+
+/// Truncate oversized chunk text with a visible gap marker (not schema elision).
+fn hard_cap_chunk_text_with_visible_truncation(payload: &mut serde_json::Value) {
+    let Some(text) = payload
         .pointer("/params/update/content/text")
         .and_then(|value| value.as_str())
-        .map(|text| text.len())
-        .unwrap_or(0);
-    if text_len <= EMIT_CHUNK_TEXT_HARD_CAP {
+    else {
+        return;
+    };
+    let marker_reserve = chunk_emit_truncation_marker(0).len() + 16;
+    let retain_budget = OBSERVER_CHUNK_MAX_TEXT_BYTES.saturating_sub(marker_reserve);
+    if text.len() <= retain_budget {
         return;
     }
-    let truncated = truncate_on_char_boundary(
-        payload
-            .pointer("/params/update/content/text")
-            .and_then(|value| value.as_str())
-            .expect("len check ensures text leaf exists"),
-        EMIT_CHUNK_TEXT_HARD_CAP,
-    );
+    let retained = truncate_on_char_boundary(text, retain_budget);
+    let removed = text.len().saturating_sub(retained.len());
+    let mut capped = retained;
+    if removed > 0 {
+        capped.push_str(&chunk_emit_truncation_marker(removed));
+    }
     if let Some(content) = payload
         .pointer_mut("/params/update/content")
         .and_then(|value| value.as_object_mut())
     {
-        content.insert("text".to_string(), serde_json::Value::String(truncated));
+        content.insert("text".to_string(), serde_json::Value::String(capped));
     }
 }
 
@@ -210,7 +230,17 @@ fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> String {
 /// Trim an oversized observer telemetry frame so its serialized form fits under
 /// [`OBSERVER_MAX_PLAINTEXT_LEN`], preserving schema for Desktop consumers.
 pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
-    if likely_under_budget(event) {
+    trim_observer_event_to_budget(
+        event,
+        TrimOptions {
+            allow_cheap_gate: false,
+            protect_chunk_text: false,
+        },
+    );
+}
+
+fn trim_observer_event_to_budget(event: &mut ObserverEvent, opts: TrimOptions) {
+    if opts.allow_cheap_gate && conservative_frame_fits(event) {
         return;
     }
     if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
@@ -219,7 +249,7 @@ pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
 
     let original_payload_bytes = value_serialized_len(&event.payload);
 
-    while let Some(leaf) = largest_shrinkable_leaf(&mut event.payload) {
+    while let Some(leaf) = largest_shrinkable_leaf(&mut event.payload, &[], &opts) {
         elide_leaf(leaf);
         if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
             return;
@@ -232,33 +262,87 @@ pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
     });
     cap_observer_metadata(event);
     if serialized_len(event) > OBSERVER_MAX_PLAINTEXT_LEN {
-        event.kind = truncate_on_char_boundary(&event.kind, MAX_METADATA_FIELD_BYTES);
+        event.kind = elide_middle_for_metadata(&event.kind);
         cap_observer_metadata(event);
     }
 }
 
-fn likely_under_budget(event: &ObserverEvent) -> bool {
-    let payload_strings = sum_string_leaf_bytes(&event.payload);
-    if payload_strings > EMIT_TRIM_LEAF_BYTES_THRESHOLD {
-        return false;
-    }
-    let envelope = event.kind.len()
-        + event.timestamp.len()
-        + event.channel_id.as_ref().map(|s| s.len()).unwrap_or(0)
-        + event.session_id.as_ref().map(|s| s.len()).unwrap_or(0)
-        + event.turn_id.as_ref().map(|s| s.len()).unwrap_or(0)
-        + event.started_at.as_ref().map(|s| s.len()).unwrap_or(0)
-        + 64;
-    payload_strings + envelope + payload_strings / 2 < OBSERVER_MAX_PLAINTEXT_LEN
+/// Conservative **upper** bound on the serialized frame size (never under-estimates
+/// JSON escaping or object keys).
+fn conservative_frame_fits(event: &ObserverEvent) -> bool {
+    conservative_serialized_estimate(event) < OBSERVER_MAX_PLAINTEXT_LEN
 }
 
-fn sum_string_leaf_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(s) => s.len(),
-        serde_json::Value::Array(items) => items.iter().map(sum_string_leaf_bytes).sum(),
-        serde_json::Value::Object(map) => map.values().map(sum_string_leaf_bytes).sum(),
-        _ => 0,
+fn conservative_serialized_estimate(event: &ObserverEvent) -> usize {
+    let mut est = 2; // `{` … `}`
+    est += conservative_json_string_field("seq", &event.seq.to_string());
+    est += conservative_json_string_field("timestamp", &event.timestamp);
+    est += conservative_json_string_field("kind", &event.kind);
+    if let Some(index) = event.agent_index {
+        est += conservative_json_number_field("agentIndex", index);
     }
+    if let Some(channel_id) = &event.channel_id {
+        est += conservative_json_string_field("channelId", channel_id);
+    }
+    if let Some(session_id) = &event.session_id {
+        est += conservative_json_string_field("sessionId", session_id);
+    }
+    if let Some(turn_id) = &event.turn_id {
+        est += conservative_json_string_field("turnId", turn_id);
+    }
+    if let Some(started_at) = &event.started_at {
+        est += conservative_json_string_field("startedAt", started_at);
+    }
+    est += 1 + conservative_quoted_string_len("payload") + 1;
+    est += conservative_json_value(&event.payload);
+    est
+}
+
+fn conservative_json_string_field(name: &str, value: &str) -> usize {
+    1 + conservative_quoted_string_len(name) + 1 + conservative_quoted_string_len(value)
+}
+
+fn conservative_json_number_field(name: &str, value: usize) -> usize {
+    1 + conservative_quoted_string_len(name) + 1 + value.to_string().len()
+}
+
+fn conservative_json_value(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(s) => conservative_quoted_string_len(s),
+        serde_json::Value::Number(number) => number.to_string().len(),
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Null => 4,
+        serde_json::Value::Array(items) => {
+            let body: usize = items
+                .iter()
+                .map(conservative_json_value)
+                .sum::<usize>()
+                .saturating_add(items.len().saturating_sub(1));
+            2 + body
+        }
+        serde_json::Value::Object(map) => {
+            let body: usize = map
+                .iter()
+                .map(|(key, item)| {
+                    conservative_quoted_string_len(key) + 1 + conservative_json_value(item)
+                })
+                .sum::<usize>()
+                .saturating_add(map.len().saturating_sub(1));
+            2 + body
+        }
+    }
+}
+
+fn conservative_quoted_string_len(value: &str) -> usize {
+    2 + value
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
 }
 
 fn cap_observer_metadata(event: &mut ObserverEvent) {
@@ -271,9 +355,26 @@ fn cap_observer_metadata(event: &mut ObserverEvent) {
 fn cap_optional_string(field: &mut Option<String>) {
     if let Some(value) = field {
         if value.len() > MAX_METADATA_FIELD_BYTES {
-            *value = truncate_on_char_boundary(value, MAX_METADATA_FIELD_BYTES);
+            *value = elide_middle_for_metadata(value);
         }
     }
+}
+
+fn elide_middle_for_metadata(value: &str) -> String {
+    if value.len() <= MAX_METADATA_FIELD_BYTES {
+        return value.to_string();
+    }
+    let head_end = floor_char_boundary(value, MAX_METADATA_FIELD_BYTES / 3);
+    let tail_start = ceil_char_boundary(
+        value,
+        value.len().saturating_sub(MAX_METADATA_FIELD_BYTES / 3),
+    );
+    let removed = tail_start.saturating_sub(head_end);
+    let mut out = String::with_capacity(MAX_METADATA_FIELD_BYTES + 32);
+    out.push_str(&value[..head_end]);
+    out.push_str(&format!("…[{removed} bytes elided]…"));
+    out.push_str(&value[tail_start..]);
+    out
 }
 
 pub(crate) fn serialized_len(event: &ObserverEvent) -> usize {
@@ -297,7 +398,7 @@ fn count_serialized_bytes<T: serde::Serialize>(value: &T) -> usize {
     let mut counter = ByteCount(0);
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,
-        Err(_) => usize::MAX,
+        Err(_) => OBSERVER_MAX_PLAINTEXT_LEN.saturating_add(1),
     }
 }
 
@@ -305,35 +406,74 @@ fn value_serialized_len(value: &serde_json::Value) -> usize {
     count_serialized_bytes(value)
 }
 
-fn largest_shrinkable_leaf(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
-    let best_len = max_shrinkable_len(value)?;
-    find_leaf_with_len(value, best_len)
+fn largest_shrinkable_leaf<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[&str],
+    opts: &TrimOptions,
+) -> Option<&'a mut serde_json::Value> {
+    let best_len = max_shrinkable_len(value, path, opts)?;
+    find_leaf_with_len(value, path, opts, best_len)
 }
 
-fn max_shrinkable_len(value: &serde_json::Value) -> Option<usize> {
+fn max_shrinkable_len(value: &serde_json::Value, path: &[&str], opts: &TrimOptions) -> Option<usize> {
+    if leaf_path_protected(path, opts) {
+        return None;
+    }
     match value {
         serde_json::Value::String(s) if leaf_shrinks(s) => Some(s.len()),
         serde_json::Value::String(_) => None,
-        serde_json::Value::Array(items) => items.iter().filter_map(max_shrinkable_len).max(),
-        serde_json::Value::Object(map) => map.values().filter_map(max_shrinkable_len).max(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                max_shrinkable_len(item, &append_path_index(path, index), opts)
+            })
+            .max(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter_map(|(key, item)| {
+                max_shrinkable_len(item, &append_path_segment(path, key.as_str()), opts)
+            })
+            .max(),
         _ => None,
     }
 }
 
-fn find_leaf_with_len(
-    value: &mut serde_json::Value,
+fn find_leaf_with_len<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[&str],
+    opts: &TrimOptions,
     target: usize,
-) -> Option<&mut serde_json::Value> {
+) -> Option<&'a mut serde_json::Value> {
+    if leaf_path_protected(path, opts) {
+        return None;
+    }
     match value {
         serde_json::Value::String(s) if s.len() == target && leaf_shrinks(s) => Some(value),
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .find_map(|item| find_leaf_with_len(item, target)),
-        serde_json::Value::Object(map) => map
-            .values_mut()
-            .find_map(|item| find_leaf_with_len(item, target)),
+        serde_json::Value::Array(items) => items.iter_mut().enumerate().find_map(|(index, item)| {
+            find_leaf_with_len(item, &append_path_index(path, index), opts, target)
+        }),
+        serde_json::Value::Object(map) => map.iter_mut().find_map(|(key, item)| {
+            find_leaf_with_len(item, &append_path_segment(path, key.as_str()), opts, target)
+        }),
         _ => None,
     }
+}
+
+fn leaf_path_protected(path: &[&str], opts: &TrimOptions) -> bool {
+    opts.protect_chunk_text && path == CHUNK_TEXT_JSON_PATH
+}
+
+fn append_path_segment<'a>(path: &[&'a str], segment: &'a str) -> Vec<&'a str> {
+    let mut next = Vec::with_capacity(path.len() + 1);
+    next.extend_from_slice(path);
+    next.push(segment);
+    next
+}
+
+fn append_path_index<'a>(path: &[&'a str], _index: usize) -> Vec<&'a str> {
+    // Array indices are not part of JSON pointer paths for our protection check.
+    append_path_segment(path, "_")
 }
 
 pub(crate) fn leaf_shrinks(s: &str) -> bool {
@@ -499,8 +639,16 @@ mod emit_payload_cap_tests {
         );
     }
 
+    fn assert_frame_within_cap(event: &ObserverEvent) {
+        assert!(
+            serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN,
+            "frame must fit cap (len={})",
+            serialized_len(event)
+        );
+    }
+
     #[test]
-    fn oversized_message_chunk_skips_elision_markers_at_emit() {
+    fn oversized_message_chunk_shows_visible_truncation_at_emit() {
         let mut event = sample_event(
             "acp_read",
             serde_json::json!({
@@ -520,21 +668,93 @@ mod emit_payload_cap_tests {
             .unwrap();
         assert!(
             !text.contains("…[elided"),
-            "chunks must not inject elision markers before coalescing"
+            "chunks must not inject schema elision markers before coalescing"
         );
+        assert!(text.contains("…[truncated"));
         assert!(text.starts_with("y"));
-        assert!(text.len() <= EMIT_CHUNK_TEXT_HARD_CAP);
+        assert_frame_within_cap(&event);
     }
 
     #[test]
-    fn likely_under_budget_skips_serialize_for_small_frames() {
+    fn conservative_gate_does_not_skip_trim_for_control_char_payload() {
+        let esc = "\u{1b}".repeat(20_000);
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({ "method": "session/update", "params": { "update": { "rawOutput": esc } } }),
+        );
+        assert!(
+            !conservative_frame_fits(&event),
+            "ESC bytes must not look under-budget via raw-length estimate"
+        );
+        fit_observer_event_at_emit(&mut event);
+        assert_frame_within_cap(&event);
+    }
+
+    #[test]
+    fn conservative_gate_does_not_skip_trim_for_many_small_blocks() {
+        let blocks: Vec<serde_json::Value> = (0..2_500)
+            .map(|index| {
+                serde_json::json!({ "type": "text", "text": format!("block-{index}") })
+            })
+            .collect();
+        let mut event = sample_event(
+            "acp_write",
+            serde_json::json!({
+                "method": "session/prompt",
+                "params": { "prompt": blocks },
+            }),
+        );
+        assert!(
+            serialized_len(&event) > OBSERVER_MAX_PLAINTEXT_LEN,
+            "precondition: many keyed blocks exceed the cap"
+        );
+        assert!(
+            !conservative_frame_fits(&event),
+            "object keys must keep conservative estimate over the cap"
+        );
+        fit_observer_event_at_emit(&mut event);
+        assert_frame_within_cap(&event);
+    }
+
+    #[test]
+    fn chunk_with_large_non_text_field_is_trimmed_at_emit() {
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-img",
+                        "content": {
+                            "text": "hello",
+                            "image": "Z".repeat(120_000),
+                        }
+                    }
+                }
+            }),
+        );
+        assert!(
+            serialized_len(&event) > OBSERVER_MAX_PLAINTEXT_LEN,
+            "precondition: non-text chunk field blows the cap"
+        );
+        fit_observer_event_at_emit(&mut event);
+        assert_frame_within_cap(&event);
+        assert_eq!(
+            event.payload["params"]["update"]["content"]["text"],
+            "hello"
+        );
+    }
+
+    #[test]
+    fn conservative_frame_fits_for_tiny_payload() {
         let event = sample_event("acp_read", serde_json::json!({ "body": "ok" }));
-        assert!(likely_under_budget(&event));
+        assert!(conservative_frame_fits(&event));
     }
 
     #[test]
-    fn metadata_fields_capped_after_stub_fallback() {
-        let long = "k".repeat(4_000);
+    fn metadata_fields_elide_middle_after_stub_fallback() {
+        let long = format!("{}{}{}", "a".repeat(150), "uuid-middle".repeat(20), "z".repeat(150));
         let mut event = ObserverEvent {
             seq: 1,
             timestamp: "2026-06-16T00:00:00Z".to_string(),
@@ -547,8 +767,25 @@ mod emit_payload_cap_tests {
             payload: serde_json::json!({ "elided": "stub", "originalBytes": 1 }),
         };
         cap_observer_metadata(&mut event);
-        assert!(event.channel_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
-        assert!(event.session_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
-        assert!(event.turn_id.as_ref().unwrap().len() <= MAX_METADATA_FIELD_BYTES);
+        for field in [
+            event.channel_id.as_ref().unwrap(),
+            event.session_id.as_ref().unwrap(),
+            event.turn_id.as_ref().unwrap(),
+        ] {
+            assert!(field.len() <= MAX_METADATA_FIELD_BYTES);
+            assert!(field.starts_with('a'));
+            assert!(field.ends_with('z'));
+        }
+    }
+
+    #[test]
+    fn publish_path_always_verifies_exact_size() {
+        let esc = "\u{1b}".repeat(20_000);
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({ "body": esc }),
+        );
+        fit_observer_event_to_budget(&mut event);
+        assert_frame_within_cap(&event);
     }
 }

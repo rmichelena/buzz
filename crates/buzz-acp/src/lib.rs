@@ -1500,7 +1500,6 @@ struct ObserverChunkKey {
 /// of raw text below the hard cap; `fit_observer_event_to_budget` (the final ceiling,
 /// keyed to `OBSERVER_MAX_PLAINTEXT_LEN` in buzz-core/observer.rs:25) is what actually
 /// guarantees the serialized frame fits. Edit one of these two and review the other.
-const OBSERVER_CHUNK_MAX_TEXT_BYTES: usize = 60_000;
 
 impl ObserverChunkCoalescer {
     /// Returns immediately-publishable events, each paired with the number of
@@ -1515,7 +1514,7 @@ impl ObserverChunkCoalescer {
 
         if let Some(pending) = self.pending.iter_mut().find(|pending| pending.key == key) {
             // Flush before appending if this would exceed the plaintext size limit.
-            if pending.text.len() + text.len() >= OBSERVER_CHUNK_MAX_TEXT_BYTES {
+            if pending.text.len() + text.len() >= observer::OBSERVER_CHUNK_MAX_TEXT_BYTES {
                 let events = self.flush();
                 // Start a new pending entry with the current chunk.
                 self.push_pending(key, event, text);
@@ -1584,14 +1583,11 @@ impl ObserverChunkCoalescer {
 fn observer_chunk_key_and_text(
     event: &observer::ObserverEvent,
 ) -> Option<(ObserverChunkKey, String)> {
-    let update = event.payload.get("params")?.get("update")?;
-    let update_type = update.get("sessionUpdate")?.as_str()?;
-    if !matches!(
-        update_type,
-        "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk"
-    ) {
+    if !observer::payload_is_coalescable_chunk(&event.payload) {
         return None;
     }
+    let update = event.payload.get("params")?.get("update")?;
+    let update_type = update.get("sessionUpdate")?.as_str()?;
 
     let text = update.get("content")?.get("text")?.as_str()?.to_string();
     let message_id = update
