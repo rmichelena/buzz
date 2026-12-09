@@ -6,6 +6,7 @@
 
 use std::{
     collections::VecDeque,
+    io::Write,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -109,8 +110,7 @@ impl ObserverHandle {
         context: &ObserverContext,
         payload: serde_json::Value,
     ) {
-        let payload = cap_observer_emit_payload(payload);
-        let event = ObserverEvent {
+        let mut event = ObserverEvent {
             seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
             timestamp: chrono::Utc::now().to_rfc3339(),
             kind: kind.into(),
@@ -121,6 +121,10 @@ impl ObserverHandle {
             started_at: context.started_at.clone(),
             payload,
         };
+        // Schema-preserving leaf elision (same path as the relay publisher) so
+        // in-process replay/broadcast copies stay under cap without flattening
+        // `params.update` or other wire shape Desktop consumes.
+        fit_observer_event_to_budget(&mut event);
 
         match self.inner.buffer.lock() {
             Ok(mut buffer) => {
@@ -138,43 +142,133 @@ impl ObserverHandle {
     }
 }
 
-/// Cap in-process observer payloads before they are cloned into the replay
-/// buffer and the broadcast channel. The relay publisher trims again before
-/// encrypting, but those two in-memory copies previously retained the full
-/// wire frame (multi-megabyte OMP shell traces).
-fn cap_observer_emit_payload(payload: serde_json::Value) -> serde_json::Value {
-    let original_bytes = serde_json::to_string(&payload)
-        .map(|serialized| serialized.len())
-        .unwrap_or(0);
-    if original_bytes <= OBSERVER_MAX_PLAINTEXT_LEN {
-        return payload;
+/// Bytes of head and tail to retain from an elided string leaf.
+pub(crate) const OBSERVER_LEAF_RETAIN_BYTES: usize = 3_000;
+
+/// Trim an oversized observer telemetry frame so its serialized form fits under
+/// [`OBSERVER_MAX_PLAINTEXT_LEN`], preserving schema for Desktop consumers.
+pub(crate) fn fit_observer_event_to_budget(event: &mut ObserverEvent) {
+    if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
+        return;
     }
-    stub_oversized_emit_payload(&payload, original_bytes)
+
+    let original_payload_bytes = value_serialized_len(&event.payload);
+
+    while let Some(leaf) = largest_shrinkable_leaf(&mut event.payload) {
+        elide_leaf(leaf);
+        if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
+            return;
+        }
+    }
+
+    event.payload = serde_json::json!({
+        "elided": format!("{} payload too large", event.kind),
+        "originalBytes": original_payload_bytes,
+    });
 }
 
-fn stub_oversized_emit_payload(payload: &serde_json::Value, original_bytes: usize) -> serde_json::Value {
-    let update = payload
-        .pointer("/params/update")
-        .or_else(|| payload.get("update"));
+pub(crate) fn serialized_len(event: &ObserverEvent) -> usize {
+    count_serialized_bytes(event)
+}
 
-    let mut stub = serde_json::json!({
-        "originalBytes": original_bytes,
-    });
-    if let Some(method) = payload.get("method").and_then(|value| value.as_str()) {
-        stub["method"] = serde_json::json!(method);
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
     }
-    if let Some(update) = update {
-        if let Some(session_update) = update.get("sessionUpdate").and_then(|v| v.as_str()) {
-            stub["sessionUpdate"] = serde_json::json!(session_update);
-        }
-        if let Some(tool_call_id) = update.get("toolCallId").and_then(|v| v.as_str()) {
-            stub["toolCallId"] = serde_json::json!(tool_call_id);
-        }
-        if let Some(status) = update.get("status").and_then(|v| v.as_str()) {
-            stub["status"] = serde_json::json!(status);
-        }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    stub
+}
+
+fn count_serialized_bytes<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = ByteCount(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn value_serialized_len(value: &serde_json::Value) -> usize {
+    count_serialized_bytes(value)
+}
+
+fn largest_shrinkable_leaf(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+    let best_len = max_shrinkable_len(value)?;
+    find_leaf_with_len(value, best_len)
+}
+
+fn max_shrinkable_len(value: &serde_json::Value) -> Option<usize> {
+    match value {
+        serde_json::Value::String(s) if leaf_shrinks(s) => Some(s.len()),
+        serde_json::Value::String(_) => None,
+        serde_json::Value::Array(items) => items.iter().filter_map(max_shrinkable_len).max(),
+        serde_json::Value::Object(map) => map.values().filter_map(max_shrinkable_len).max(),
+        _ => None,
+    }
+}
+
+fn find_leaf_with_len(
+    value: &mut serde_json::Value,
+    target: usize,
+) -> Option<&mut serde_json::Value> {
+    match value {
+        serde_json::Value::String(s) if s.len() == target && leaf_shrinks(s) => Some(value),
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .find_map(|item| find_leaf_with_len(item, target)),
+        serde_json::Value::Object(map) => map
+            .values_mut()
+            .find_map(|item| find_leaf_with_len(item, target)),
+        _ => None,
+    }
+}
+
+pub(crate) fn leaf_shrinks(s: &str) -> bool {
+    let (head_end, tail_start) = elision_boundaries(s);
+    tail_start > head_end && {
+        let removed = tail_start - head_end;
+        let marker = elision_marker(removed);
+        head_end + marker.len() + (s.len() - tail_start) < s.len()
+    }
+}
+
+fn elide_leaf(leaf: &mut serde_json::Value) {
+    let serde_json::Value::String(s) = leaf else {
+        return;
+    };
+    let (head_end, tail_start) = elision_boundaries(s);
+    let removed = tail_start - head_end;
+    let mut elided = String::with_capacity(head_end + 32 + (s.len() - tail_start));
+    elided.push_str(&s[..head_end]);
+    elided.push_str(&elision_marker(removed));
+    elided.push_str(&s[tail_start..]);
+    *s = elided;
+}
+
+fn elision_marker(removed_bytes: usize) -> String {
+    format!("…[elided {removed_bytes} bytes]…")
+}
+
+fn elision_boundaries(s: &str) -> (usize, usize) {
+    let head_end = floor_char_boundary(s, OBSERVER_LEAF_RETAIN_BYTES.min(s.len()));
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(OBSERVER_LEAF_RETAIN_BYTES));
+    (head_end, tail_start.max(head_end))
+}
+
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 /// Build observer context values from optional channel/session/turn IDs.
@@ -210,6 +304,20 @@ pub fn context_for_turn(
 mod emit_payload_cap_tests {
     use super::*;
 
+    fn sample_event(kind: &str, payload: serde_json::Value) -> ObserverEvent {
+        ObserverEvent {
+            seq: 1,
+            timestamp: "2026-06-16T00:00:00Z".to_string(),
+            kind: kind.to_string(),
+            agent_index: Some(0),
+            channel_id: None,
+            session_id: None,
+            turn_id: None,
+            started_at: None,
+            payload,
+        }
+    }
+
     fn tool_call_update_payload(raw_output_len: usize) -> serde_json::Value {
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -229,28 +337,33 @@ mod emit_payload_cap_tests {
     #[test]
     fn small_payload_passes_through_unchanged() {
         let payload = tool_call_update_payload(32);
-        let capped = cap_observer_emit_payload(payload.clone());
-        assert_eq!(capped, payload);
+        let mut event = sample_event("acp_read", payload.clone());
+        fit_observer_event_to_budget(&mut event);
+        assert_eq!(event.payload, payload);
     }
 
     #[test]
-    fn oversized_payload_becomes_parseable_stub_with_tool_call_id() {
+    fn oversized_payload_preserves_params_update_schema() {
         let payload = tool_call_update_payload(100_000);
-        let capped = cap_observer_emit_payload(payload);
+        let mut event = sample_event("acp_read", payload);
+        fit_observer_event_to_budget(&mut event);
+
+        assert!(serialized_len(&event) <= OBSERVER_MAX_PLAINTEXT_LEN);
+        let update = &event.payload["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call_update");
+        assert_eq!(update["toolCallId"], "tool-bash-1");
+        assert_eq!(update["status"], "in_progress");
         assert!(
-            capped.get("rawOutput").is_none(),
-            "stub must drop oversized leaf"
+            update["rawOutput"]
+                .as_str()
+                .unwrap()
+                .contains("…[elided"),
+            "oversized leaf must be elided in place, not dropped"
         );
-        assert_eq!(capped["method"], "session/update");
-        assert_eq!(capped["sessionUpdate"], "tool_call_update");
-        assert_eq!(capped["toolCallId"], "tool-bash-1");
-        assert_eq!(capped["status"], "in_progress");
-        assert!(capped["originalBytes"].as_u64().unwrap() > OBSERVER_MAX_PLAINTEXT_LEN as u64);
-        serde_json::to_string(&capped).expect("stub must be valid JSON");
     }
 
     #[test]
-    fn emit_stores_stub_in_buffer_and_broadcast() {
+    fn emit_stores_trimmed_payload_in_buffer_and_broadcast() {
         let observer = ObserverHandle::in_process();
         let mut rx = observer.subscribe();
         let payload = tool_call_update_payload(100_000);
@@ -263,9 +376,38 @@ mod emit_payload_cap_tests {
 
         let snapshot = observer.snapshot();
         assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].payload["toolCallId"], "tool-bash-1");
+        assert_eq!(
+            snapshot[0].payload["params"]["update"]["toolCallId"],
+            "tool-bash-1"
+        );
 
-        let live = rx.try_recv().expect("broadcast must deliver stub");
-        assert_eq!(live.payload["toolCallId"], "tool-bash-1");
+        let live = rx.try_recv().expect("broadcast must deliver trimmed frame");
+        assert_eq!(
+            live.payload["params"]["update"]["toolCallId"],
+            "tool-bash-1"
+        );
+    }
+
+    #[test]
+    fn oversized_message_chunk_preserves_content_text() {
+        let mut event = sample_event(
+            "acp_read",
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-1",
+                        "content": { "text": "y".repeat(100_000) }
+                    }
+                }
+            }),
+        );
+        fit_observer_event_to_budget(&mut event);
+        let text = event.payload["params"]["update"]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("…[elided"));
+        assert!(text.starts_with("y"));
     }
 }

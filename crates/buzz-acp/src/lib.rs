@@ -1221,8 +1221,8 @@ impl ObserverPublishQueue {
         // Pre-trim at enqueue so (a) byte accounting reflects what will ship
         // and (b) one oversized leaf cannot force every frame it touches into
         // whole-envelope elision downstream.
-        fit_observer_event_to_budget(&mut event);
-        let bytes = serialized_len(&event);
+        observer::fit_observer_event_to_budget(&mut event);
+        let bytes = observer::serialized_len(&event);
         self.pending_bytes += bytes;
         self.events.push_back((bytes, source_events, event));
     }
@@ -1312,7 +1312,7 @@ impl ObserverPublishQueue {
             if gathering && event.channel_id == channel {
                 picked.push(event);
                 if picked.len() > 1
-                    && serialized_len(&batch_envelope(&picked)) > OBSERVER_MAX_PLAINTEXT_LEN
+                    && observer::serialized_len(&batch_envelope(&picked)) > OBSERVER_MAX_PLAINTEXT_LEN
                 {
                     // Frame full: the overflow event stays queued and leads
                     // its channel's next slot.
@@ -1546,7 +1546,7 @@ impl ObserverChunkCoalescer {
         // real memory, so both count — charging only `serialized_len` lets a
         // high-cardinality flood retain up to 2x the byte budget (each entry
         // undercounts by exactly its first chunk's length).
-        let bytes = serialized_len(&event) + text.len();
+        let bytes = observer::serialized_len(&event) + text.len();
         self.pending_bytes += bytes;
         self.pending.push(PendingObserverChunk {
             key,
@@ -1626,168 +1626,6 @@ fn set_observer_chunk_text(payload: &mut serde_json::Value, text: String) {
     }
 }
 
-/// Bytes of head and tail to retain from an elided string leaf — the value
-/// shown to the renderer at each end. The ONLY tuning knob here: large enough
-/// that a clipped diff/tool-result still shows real content, small enough that
-/// eliding actually shrinks the frame.
-const OBSERVER_LEAF_RETAIN_BYTES: usize = 3_000;
-
-/// Trim an oversized observer telemetry frame so its SERIALIZED form fits under
-/// `OBSERVER_MAX_PLAINTEXT_LEN`, instead of dropping the whole frame (silent
-/// telemetry loss). The common case — a frame already under budget — is left
-/// byte-identical.
-///
-/// The cap is measured in SERIALIZED bytes (JSON escaping makes serialized
-/// length differ from raw), so the stop condition is always a full reserialize
-/// of the whole frame: that counts the envelope, the variable `Option<String>`
-/// IDs, and any elision markers exactly. No separate margin constant is needed.
-///
-/// Termination is provable: each iteration elides the largest string leaf that
-/// would STRICTLY shrink the serialized frame, then reserializes. Shrinkability
-/// is re-evaluated against each leaf's CURRENT value, so a leaf already at its
-/// retained floor can never be re-elided — the loop strictly decreases the
-/// serialized length each pass and is bounded by the leaf count. When no leaf
-/// can shrink the frame and it still overflows, the payload is replaced with a
-/// tiny stub, which trivially fits. Monotone decrease, bounded below by the stub.
-///
-/// **Signature choice (`&mut`, double-serialize accepted):** on the common
-/// under-budget path this serializes the frame once to decide it fits, then
-/// `encrypt_observer_payload` serializes it again — one extra `to_string` of an
-/// already-small frame. Reusing that string would mean changing buzz-core's
-/// `encrypt_observer_payload` signature or adding a parallel encrypt path; both
-/// are out of this change's scope (buzz-core stays untouched). The clean `&mut`
-/// signature with one cheap redundant serialize is the deliberate tradeoff.
-fn fit_observer_event_to_budget(event: &mut observer::ObserverEvent) {
-    if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
-        return;
-    }
-
-    // Raw size of the payload we are about to trim, captured before mutation so
-    // the stub's `originalBytes` reports source bytes discarded, not serialized
-    // overflow — consistent with the per-leaf marker's raw byte count.
-    let original_payload_bytes = serde_json::to_string(&event.payload)
-        .map(|s| s.len())
-        .unwrap_or(0);
-
-    // Elide the largest shrinkable leaf, reserialize, repeat. Each successful
-    // elision strictly shrinks the serialized frame, and a floored leaf can
-    // never be re-elided, so the loop is bounded by the leaf count.
-    while let Some(leaf) = largest_shrinkable_leaf(&mut event.payload) {
-        elide_leaf(leaf);
-        if serialized_len(event) <= OBSERVER_MAX_PLAINTEXT_LEN {
-            return;
-        }
-    }
-
-    // No leaf can shrink the frame further and it still overflows: replace the
-    // whole payload with a stub that is trivially under-cap.
-    event.payload = serde_json::json!({
-        "elided": format!("{} payload too large", event.kind),
-        "originalBytes": original_payload_bytes,
-    });
-}
-
-fn serialized_len(event: &observer::ObserverEvent) -> usize {
-    serde_json::to_string(event).map(|s| s.len()).unwrap_or(0)
-}
-
-/// Find the longest string leaf that would STRICTLY shrink if elided, returning
-/// a mutable handle to it. A leaf shrinks only if `head + marker + tail` is
-/// shorter than its current value (the marker-pushback guard); a leaf already at
-/// its retained floor fails this test and is skipped, which is what bounds the
-/// loop. Returns `None` when no leaf can shrink.
-fn largest_shrinkable_leaf(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
-    // First pass: find the byte length of the best candidate without holding a
-    // borrow, then re-descend to return the matching mutable reference. Two
-    // immutable-style passes keep the borrow checker happy without unsafe.
-    let best_len = max_shrinkable_len(value)?;
-    find_leaf_with_len(value, best_len)
-}
-
-/// Largest current length among string leaves that can strictly shrink.
-fn max_shrinkable_len(value: &serde_json::Value) -> Option<usize> {
-    match value {
-        serde_json::Value::String(s) if leaf_shrinks(s) => Some(s.len()),
-        serde_json::Value::String(_) => None,
-        serde_json::Value::Array(items) => items.iter().filter_map(max_shrinkable_len).max(),
-        serde_json::Value::Object(map) => map.values().filter_map(max_shrinkable_len).max(),
-        _ => None,
-    }
-}
-
-/// Return the first string leaf whose current length equals `target` and that
-/// can strictly shrink. Used after `max_shrinkable_len` to re-acquire a mutable
-/// borrow of the chosen leaf.
-fn find_leaf_with_len(
-    value: &mut serde_json::Value,
-    target: usize,
-) -> Option<&mut serde_json::Value> {
-    match value {
-        serde_json::Value::String(s) if s.len() == target && leaf_shrinks(s) => Some(value),
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .find_map(|item| find_leaf_with_len(item, target)),
-        serde_json::Value::Object(map) => map
-            .values_mut()
-            .find_map(|item| find_leaf_with_len(item, target)),
-        _ => None,
-    }
-}
-
-/// True when eliding `s` to head + marker + tail yields a strictly shorter raw
-/// string. The marker width grows with `N` (bytes removed), so a leaf only
-/// marginally larger than the retained ends must NOT be touched.
-fn leaf_shrinks(s: &str) -> bool {
-    let (head_end, tail_start) = elision_boundaries(s);
-    tail_start > head_end && {
-        let removed = tail_start - head_end;
-        let marker = elision_marker(removed);
-        head_end + marker.len() + (s.len() - tail_start) < s.len()
-    }
-}
-
-/// Replace the middle of a string leaf with `…[elided N bytes]…`, keeping a head
-/// and tail slice on UTF-8 char boundaries. `N` is RAW bytes removed.
-fn elide_leaf(leaf: &mut serde_json::Value) {
-    let serde_json::Value::String(s) = leaf else {
-        return;
-    };
-    let (head_end, tail_start) = elision_boundaries(s);
-    let removed = tail_start - head_end;
-    let mut elided = String::with_capacity(head_end + 32 + (s.len() - tail_start));
-    elided.push_str(&s[..head_end]);
-    elided.push_str(&elision_marker(removed));
-    elided.push_str(&s[tail_start..]);
-    *s = elided;
-}
-
-fn elision_marker(removed_bytes: usize) -> String {
-    format!("…[elided {removed_bytes} bytes]…")
-}
-
-/// Byte offsets bounding the elided middle, snapped to char boundaries so we
-/// never split a multi-byte char. Returns `(head_end, tail_start)` with
-/// `head_end <= tail_start`.
-fn elision_boundaries(s: &str) -> (usize, usize) {
-    let head_end = floor_char_boundary(s, OBSERVER_LEAF_RETAIN_BYTES.min(s.len()));
-    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(OBSERVER_LEAF_RETAIN_BYTES));
-    (head_end, tail_start.max(head_end))
-}
-
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
 async fn publish_relay_observer_event(
     publisher: &RelayEventPublisher,
     keys: &nostr::Keys,
@@ -1798,7 +1636,7 @@ async fn publish_relay_observer_event(
 ) {
     // Trim oversized frames to fit the plaintext cap rather than letting
     // encrypt_observer_payload reject and drop them whole (silent telemetry loss).
-    fit_observer_event_to_budget(&mut event);
+    observer::fit_observer_event_to_budget(&mut event);
     let encrypted = match encrypt_observer_payload(keys, owner_pubkey, &event) {
         Ok(encrypted) => encrypted,
         Err(error) => {
@@ -9127,8 +8965,8 @@ mod observer_snapshot_race_tests {
         );
     }
 
-    /// Oversized wire frames are stubbed at emit time; the relay publisher must
-    /// still encrypt and forward the capped payload.
+    /// Oversized wire frames are trimmed at emit time; the relay publisher must
+    /// still encrypt and forward the schema-preserving payload.
     #[tokio::test(start_paused = true)]
     async fn stubbed_oversized_emit_publishes_through_relay() {
         let observer = observer::ObserverHandle::in_process();
@@ -9154,7 +8992,10 @@ mod observer_snapshot_race_tests {
         );
         let rx = observer.subscribe();
         let snapshot = observer.snapshot();
-        assert_eq!(snapshot[0].payload["toolCallId"], "tool-99");
+        assert_eq!(
+            snapshot[0].payload["params"]["update"]["toolCallId"],
+            "tool-99"
+        );
         drop(observer);
 
         run_relay_observer_publisher(
@@ -9171,12 +9012,19 @@ mod observer_snapshot_race_tests {
         let event = published_rx
             .recv()
             .await
-            .expect("publisher must emit stubbed frame");
+            .expect("publisher must emit trimmed frame");
         let payload: serde_json::Value =
             decrypt_observer_payload(&owner_keys, &event).expect("decrypt published frame");
-        assert_eq!(payload["payload"]["toolCallId"], "tool-99");
-        assert_eq!(payload["payload"]["status"], "completed");
-        assert!(payload["payload"].get("rawOutput").is_none());
+        let update = &payload["payload"]["params"]["update"];
+        assert_eq!(update["toolCallId"], "tool-99");
+        assert_eq!(update["status"], "completed");
+        assert!(
+            update["rawOutput"]
+                .as_str()
+                .unwrap()
+                .contains("…[elided"),
+            "oversized rawOutput must be elided in place"
+        );
     }
 }
 
@@ -9234,13 +9082,13 @@ mod observer_publish_queue_tests {
         let fifo: usize = queue
             .events
             .iter()
-            .map(|(_, _, event)| serialized_len(event))
+            .map(|(_, _, event)| observer::serialized_len(event))
             .sum();
         let coalescer: usize = queue
             .coalescer
             .pending
             .iter()
-            .map(|pending| serialized_len(&pending.event) + pending.text.len())
+            .map(|pending| observer::serialized_len(&pending.event) + pending.text.len())
             .sum();
         fifo + coalescer
     }
@@ -9426,7 +9274,7 @@ mod observer_publish_queue_tests {
             frames.len()
         );
         for frame in &frames {
-            assert!(serialized_len(frame) <= OBSERVER_MAX_PLAINTEXT_LEN);
+            assert!(observer::serialized_len(frame) <= OBSERVER_MAX_PLAINTEXT_LEN);
         }
         // Within each channel, FIFO order survives the gather.
         let mut seqs_a = Vec::new();
@@ -9467,7 +9315,7 @@ mod observer_publish_queue_tests {
         let mut seen = Vec::new();
         for frame in &frames {
             assert!(
-                serialized_len(frame) <= OBSERVER_MAX_PLAINTEXT_LEN,
+                observer::serialized_len(frame) <= OBSERVER_MAX_PLAINTEXT_LEN,
                 "every emitted frame must fit the plaintext cap"
             );
             seen.extend(frame_seqs(frame));
@@ -13480,7 +13328,7 @@ mod observer_payload_trim_tests {
     fn test_under_budget_frame_passes_through_byte_identical() {
         let mut event = event_with_payload("acp_read", serde_json::json!({ "body": "small" }));
         let before = serialized(&event);
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
         assert_eq!(
             serialized(&event),
             before,
@@ -13492,7 +13340,7 @@ mod observer_payload_trim_tests {
     fn test_single_giant_leaf_is_elided_to_fit_with_envelope_intact() {
         let big = "x".repeat(100_000);
         let mut event = event_with_payload("acp_read", serde_json::json!({ "body": big }));
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(
             serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN,
@@ -13509,11 +13357,11 @@ mod observer_payload_trim_tests {
 
         let leaf = event.payload["body"].as_str().unwrap();
         assert!(
-            leaf.starts_with(&"x".repeat(OBSERVER_LEAF_RETAIN_BYTES)),
+            leaf.starts_with(&"x".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES)),
             "head retained"
         );
         assert!(
-            leaf.ends_with(&"x".repeat(OBSERVER_LEAF_RETAIN_BYTES)),
+            leaf.ends_with(&"x".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES)),
             "tail retained"
         );
         // N in the marker is RAW bytes removed: original len minus retained len.
@@ -13562,7 +13410,7 @@ mod observer_payload_trim_tests {
             "precondition: oversized event body pushes the frame over the cap"
         );
 
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(
             serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN,
@@ -13606,7 +13454,7 @@ mod observer_payload_trim_tests {
                 "medium": "b".repeat(20_000),
             }),
         );
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN);
         assert!(
@@ -13636,7 +13484,7 @@ mod observer_payload_trim_tests {
                 }
             }),
         );
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN);
         let text = event.payload["params"]["update"]["content"]["text"]
@@ -13650,7 +13498,7 @@ mod observer_payload_trim_tests {
         // Many leaves each too small to shrink on their own (below 2x retain),
         // collectively over the cap. No leaf can strictly shrink, so the trimmer
         // must terminate via the stub rather than loop forever.
-        let leaf = "m".repeat(OBSERVER_LEAF_RETAIN_BYTES); // shorter than head+tail → cannot shrink
+        let leaf = "m".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES); // shorter than head+tail → cannot shrink
         let items: Vec<serde_json::Value> = (0..40)
             .map(|_| serde_json::Value::String(leaf.clone()))
             .collect();
@@ -13660,7 +13508,7 @@ mod observer_payload_trim_tests {
             "precondition: frame is over the cap"
         );
 
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN);
         assert_eq!(
@@ -13676,13 +13524,13 @@ mod observer_payload_trim_tests {
         // A frame already under budget whose only leaf is below the shrink floor:
         // nothing should change. (Under-budget short-circuits, and even if forced,
         // leaf_shrinks would reject it.)
-        let short = "s".repeat(OBSERVER_LEAF_RETAIN_BYTES); // == head; cannot strictly shrink
+        let short = "s".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES); // == head; cannot strictly shrink
         assert!(
-            !leaf_shrinks(&short),
+            !observer::leaf_shrinks(&short),
             "a leaf at the retain floor must not shrink"
         );
-        let longer = "L".repeat(OBSERVER_LEAF_RETAIN_BYTES * 2 + 100);
-        assert!(leaf_shrinks(&longer), "a clearly larger leaf must shrink");
+        let longer = "L".repeat(observer::OBSERVER_LEAF_RETAIN_BYTES * 2 + 100);
+        assert!(observer::leaf_shrinks(&longer), "a clearly larger leaf must shrink");
     }
 
     #[test]
@@ -13691,7 +13539,7 @@ mod observer_payload_trim_tests {
         // boundaries and never panic or produce invalid UTF-8.
         let big: String = "…".repeat(40_000); // 120_000 bytes
         let mut event = event_with_payload("acp_read", serde_json::json!({ "body": big }));
-        fit_observer_event_to_budget(&mut event);
+        observer::fit_observer_event_to_budget(&mut event);
 
         assert!(serialized(&event).len() <= OBSERVER_MAX_PLAINTEXT_LEN);
         let leaf = event.payload["body"].as_str().unwrap();
